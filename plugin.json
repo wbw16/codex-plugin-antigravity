@@ -1,0 +1,17 @@
+{
+  "name": "codex",
+  "displayName": "OpenAI Codex",
+  "version": "1.0.6",
+  "description": "Invoke OpenAI Codex CLI from Antigravity for read-only code reviews, adversarial design reviews, and delegated coding or debugging rescue tasks.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "OpenAI",
+    "url": "https://github.com/openai/codex-plugin-cc"
+  },
+  "repository": "https://github.com/wbw16/codex-plugin-antigravity",
+  "suggestedPrompts": [
+    "用 Codex 审查当前仓库的代码改动 (codex review)",
+    "用 Codex 做一次对抗式审查，挑出架构与设计隐患",
+    "把这个棘手问题委派给 Codex 排查并修复 (codex rescue)"
+  ]
+}
