@@ -1,3 +1,4 @@
+// Modified by wbw16 for Google Antigravity (adapted from openai/codex-plugin-cc).
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
@@ -48,12 +49,15 @@ export async function sendBrokerShutdown(endpoint) {
   await new Promise((resolve) => {
     const socket = connectToEndpoint(endpoint);
     socket.setEncoding("utf8");
+    socket.setTimeout(5000, () => {
+      socket.destroy();
+      resolve();
+    });
     socket.on("connect", () => {
       socket.write(`${JSON.stringify({ id: 1, method: "broker/shutdown", params: {} })}\n`);
     });
     socket.on("data", () => {
       socket.end();
-      resolve();
     });
     socket.on("error", resolve);
     socket.on("close", resolve);

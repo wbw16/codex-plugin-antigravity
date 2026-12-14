@@ -6,6 +6,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFileSync, spawnSync } from "node:child_process";
 import { sendBrokerShutdown } from "../scripts/lib/broker-lifecycle.mjs";
+import { terminateProcessTree } from "../scripts/lib/process.mjs";
 
 const cli = fileURLToPath(new URL("../scripts/codex-companion.mjs", import.meta.url));
 function fixture(t, mode = "normal") {
@@ -30,10 +31,14 @@ function fixture(t, mode = "normal") {
       if (!fs.existsSync(root)) continue;
       for (const name of fs.readdirSync(root)) {
         const file = path.join(root, name, "broker.json");
-        if (fs.existsSync(file)) await sendBrokerShutdown(JSON.parse(fs.readFileSync(file)).endpoint);
+        if (fs.existsSync(file)) {
+          const session = JSON.parse(fs.readFileSync(file, "utf8"));
+          await sendBrokerShutdown(session.endpoint);
+          if (session.pid) terminateProcessTree(session.pid);
+        }
       }
     }
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
   function raw(...args) {
     const p = spawnSync(process.execPath, [cli, ...args], { env, cwd, encoding: "utf8", timeout: 6500 });

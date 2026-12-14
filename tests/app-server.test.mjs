@@ -9,6 +9,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { sendBrokerShutdown } from "../scripts/lib/broker-lifecycle.mjs";
+import { terminateProcessTree } from "../scripts/lib/process.mjs";
 
 const exec = promisify(execFile);
 const cli = fileURLToPath(new URL("../scripts/codex-companion.mjs", import.meta.url));
@@ -48,11 +49,15 @@ test("real Codex app-server with local Responses fixture", { skip: process.env.T
     if (fs.existsSync(state)) {
       for (const entry of fs.readdirSync(state)) {
         const file = path.join(state, entry, "broker.json");
-        if (fs.existsSync(file)) await sendBrokerShutdown(JSON.parse(fs.readFileSync(file)).endpoint);
+        if (fs.existsSync(file)) {
+          const session = JSON.parse(fs.readFileSync(file, "utf8"));
+          await sendBrokerShutdown(session.endpoint);
+          if (session.pid) terminateProcessTree(session.pid);
+        }
       }
     }
-    server.close();
-    fs.rmSync(dir, { recursive: true, force: true });
+    await new Promise(resolve => server.close(resolve));
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
   fs.writeFileSync(path.join(home, "config.toml"), `model_provider = "localtest"
 model = "gpt-6.2-sol"

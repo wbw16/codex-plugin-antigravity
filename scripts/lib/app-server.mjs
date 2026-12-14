@@ -1,4 +1,4 @@
-// Adapted from openai/codex-plugin-cc for Google Antigravity (manifest path and client info).
+// Modified by wbw16 for Google Antigravity (adapted from openai/codex-plugin-cc).
 /**
  * @typedef {Error & { data?: unknown, rpcCode?: number }} ProtocolError
  * @typedef {import("./app-server-protocol").AppServerMethod} AppServerMethod

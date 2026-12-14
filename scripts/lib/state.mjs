@@ -1,3 +1,4 @@
+// Modified by wbw16 for Google Antigravity (adapted from openai/codex-plugin-cc).
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";

@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// Modified by wbw16 for Google Antigravity (adapted from openai/codex-plugin-cc).
 
 import fs from "node:fs";
 import net from "node:net";
@@ -107,22 +108,29 @@ async function main() {
     }
   }
 
-  async function shutdown(server) {
-    if (closing) return;
+  let shutdownPromise = null;
+  function shutdown(server, beforeCloseSockets) {
+    if (shutdownPromise) {
+      return shutdownPromise;
+    }
     closing = true;
     clearTimeout(idleTimer);
-    const stopped = new Promise((resolve) => server.close(resolve));
-    for (const socket of sockets) {
-      socket.end();
-    }
-    await appClient.close().catch(() => {});
-    await stopped;
-    if (listenTarget.kind === "unix" && fs.existsSync(listenTarget.path)) {
-      fs.unlinkSync(listenTarget.path);
-    }
-    if (pidFile && fs.existsSync(pidFile)) {
-      fs.unlinkSync(pidFile);
-    }
+    shutdownPromise = (async () => {
+      await appClient.close().catch(() => {});
+      beforeCloseSockets?.();
+      const stopped = new Promise((resolve) => server.close(resolve));
+      for (const socket of sockets) {
+        socket.end();
+      }
+      await stopped;
+      if (listenTarget.kind === "unix" && fs.existsSync(listenTarget.path)) {
+        fs.unlinkSync(listenTarget.path);
+      }
+      if (pidFile && fs.existsSync(pidFile)) {
+        fs.unlinkSync(pidFile);
+      }
+    })();
+    return shutdownPromise;
   }
 
   appClient.setNotificationHandler(routeNotification);
@@ -171,8 +179,7 @@ async function main() {
         }
 
         if (message.id !== undefined && message.method === "broker/shutdown") {
-          send(socket, { id: message.id, result: {} });
-          await shutdown(server);
+          await shutdown(server, () => send(socket, { id: message.id, result: {} }));
           process.exit(0);
         }
 

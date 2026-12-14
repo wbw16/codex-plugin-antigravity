@@ -1,3 +1,4 @@
+// Modified by wbw16 for Google Antigravity (adapted from openai/codex-plugin-cc).
 /**
  * @typedef {import("./app-server-protocol").AppServerNotification} AppServerNotification
  * @typedef {import("./app-server-protocol").ReviewTarget} ReviewTarget

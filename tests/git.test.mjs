@@ -8,7 +8,7 @@ import { collectReviewContext, getWorkingTreeState } from "../scripts/lib/git.mj
 
 function repo(t) {
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "review-"));
-  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   execFileSync("git", ["init", "-q"], { cwd });
   return cwd;
 }

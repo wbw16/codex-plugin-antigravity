@@ -1,6 +1,6 @@
 # OpenAI Codex Plugin for Antigravity
 
-Google Antigravity plugin adapted from [`openai/codex-plugin-cc`](https://github.com/openai/codex-plugin-cc) (v1.0.6, Apache-2.0).
+Google Antigravity plugin adapted from [`openai/codex-plugin-cc`](https://github.com/openai/codex-plugin-cc) (Apache-2.0).
 
 Invoke your local OpenAI Codex CLI directly from Antigravity for read-only code reviews, adversarial architectural reviews, and delegated debugging or implementation tasks.
 
@@ -98,4 +98,5 @@ The optional integration test runs the installed CLI with a temporary Codex home
 
 Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
 
-Original work Copyright 2026 OpenAI ([`openai/codex-plugin-cc`](https://github.com/openai/codex-plugin-cc)).
+- Original work ([`openai/codex-plugin-cc`](https://github.com/openai/codex-plugin-cc)): Copyright 2026 OpenAI.
+- Google Antigravity adaptation and modifications ([`wbw16/codex-plugin-antigravity`](https://github.com/wbw16/codex-plugin-antigravity)): Copyright 2026 wbw16.

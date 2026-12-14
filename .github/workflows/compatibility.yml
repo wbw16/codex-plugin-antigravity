@@ -9,8 +9,8 @@ jobs:
       matrix:
         codex: ["0.174.0", "0.177.4"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
         with:
           node-version: 22
       - run: npm install --no-save --ignore-scripts @openai/codex@${{ matrix.codex }} typescript@6.0.2 @types/node@22

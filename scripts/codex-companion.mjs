@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// Modified by wbw16 for Google Antigravity (adapted from openai/codex-plugin-cc).
 
 import { spawn } from "node:child_process";
 import fs from "node:fs";
