@@ -8,6 +8,7 @@
  * @typedef {import("./app-server-protocol").CodexAppServerClientOptions} CodexAppServerClientOptions
  * @typedef {import("./app-server-protocol").InitializeCapabilities} InitializeCapabilities
  */
+import { RPC_TIMEOUT_MS } from "./timeouts.mjs";
 import fs from "node:fs";
 import net from "node:net";
 import process from "node:process";
@@ -85,16 +86,26 @@ class AppServerClientBase {
    * @returns {Promise<import("./app-server-protocol").AppServerResponse<M>>}
    */
   request(method, params) {
-    if (this.closed) {
-      throw new Error("codex app-server client is closed.");
+    if (this.closed || this.exitResolved) {
+      return Promise.reject(this.exitError ?? new Error("codex app-server client is closed."));
     }
 
     const id = this.nextId;
     this.nextId += 1;
 
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject, method });
-      this.sendMessage({ id, method, params });
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`Codex RPC ${method} timed out after ${RPC_TIMEOUT_MS} ms.`));
+      }, RPC_TIMEOUT_MS);
+      this.pending.set(id, { resolve, reject, method, timer });
+      try {
+        this.sendMessage({ id, method, params });
+      } catch (error) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject(error);
+      }
     });
   }
 
@@ -140,6 +151,7 @@ class AppServerClientBase {
         return;
       }
       this.pending.delete(message.id);
+      clearTimeout(pending.timer);
 
       if (message.error) {
         pending.reject(createProtocolError(message.error.message ?? `codex app-server ${pending.method} failed.`, message.error));
@@ -170,6 +182,7 @@ class AppServerClientBase {
     this.exitError = error ?? null;
 
     for (const pending of this.pending.values()) {
+      clearTimeout(pending.timer);
       pending.reject(this.exitError ?? new Error("codex app-server connection closed."));
     }
     this.pending.clear();
@@ -196,6 +209,9 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
       windowsHide: true
     });
 
+    this.proc.stdin.on("error", (error) => this.handleExit(error));
+    this.proc.stdout.on("error", (error) => this.handleExit(error));
+    this.proc.stdout.on("end", () => this.handleExit(null));
     this.proc.stdout.setEncoding("utf8");
     this.proc.stderr.setEncoding("utf8");
 
@@ -242,7 +258,8 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
       this.readline.close();
     }
 
-    if (this.proc && !this.proc.killed) {
+    if (!this.proc) return;
+    if (!this.proc.killed) {
       this.proc.stdin.end();
       setTimeout(() => {
         if (this.proc && !this.proc.killed && this.proc.exitCode === null) {
@@ -260,7 +277,18 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
             this.proc.kill("SIGTERM");
           }
         }
-      }, 50).unref?.();
+      }, 250).unref?.();
+      const forceClose = setTimeout(() => {
+        if (this.proc.exitCode === null && this.proc.signalCode === null) {
+          this.proc.kill("SIGKILL");
+        }
+        this.proc.stdout.destroy();
+        this.proc.stderr.destroy();
+        this.proc.stdin.destroy();
+        this.handleExit(null);
+      }, 2000);
+      forceClose.unref();
+      this.proc.once("close", () => clearTimeout(forceClose));
     }
 
     await this.exitPromise;
@@ -288,7 +316,11 @@ class BrokerCodexAppServerClient extends AppServerClientBase {
       const target = parseBrokerEndpoint(this.endpoint);
       this.socket = net.createConnection({ path: target.path });
       this.socket.setEncoding("utf8");
-      this.socket.on("connect", resolve);
+      const timer = setTimeout(() => this.socket.destroy(new Error("Codex broker connect timed out.")), RPC_TIMEOUT_MS);
+      this.socket.once("connect", () => {
+        clearTimeout(timer);
+        resolve();
+      });
       this.socket.on("data", (chunk) => {
         this.handleChunk(chunk);
       });
@@ -299,6 +331,8 @@ class BrokerCodexAppServerClient extends AppServerClientBase {
         this.handleExit(error);
       });
       this.socket.on("close", () => {
+        clearTimeout(timer);
+        reject(this.exitError ?? new Error("Codex broker closed during connect."));
         this.handleExit(this.exitError);
       });
     });
@@ -317,9 +351,8 @@ class BrokerCodexAppServerClient extends AppServerClientBase {
     }
 
     this.closed = true;
-    if (this.socket) {
-      this.socket.end();
-    }
+    if (!this.socket) return;
+    this.socket.destroy();
     await this.exitPromise;
   }
 
@@ -349,7 +382,12 @@ export class CodexAppServerClient {
     const client = brokerEndpoint
       ? new BrokerCodexAppServerClient(cwd, { ...options, brokerEndpoint })
       : new SpawnedCodexAppServerClient(cwd, options);
-    await client.initialize();
-    return client;
+    try {
+      await client.initialize();
+      return client;
+    } catch (error) {
+      await client.close().catch(() => {});
+      throw error;
+    }
   }
 }

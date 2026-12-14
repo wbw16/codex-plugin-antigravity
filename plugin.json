@@ -1,12 +1,12 @@
 {
   "name": "codex",
   "displayName": "OpenAI Codex",
-  "version": "1.0.6",
+  "version": "1.1.0",
   "description": "Invoke OpenAI Codex CLI from Antigravity for read-only code reviews, adversarial design reviews, and delegated coding or debugging rescue tasks.",
   "logo": "assets/logo.svg",
   "author": {
-    "name": "OpenAI",
-    "url": "https://github.com/openai/codex-plugin-cc"
+    "name": "wbw16",
+    "url": "https://github.com/wbw16/codex-plugin-antigravity"
   },
   "repository": "https://github.com/wbw16/codex-plugin-antigravity",
   "suggestedPrompts": [

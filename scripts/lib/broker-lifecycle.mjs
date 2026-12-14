@@ -26,6 +26,10 @@ export async function waitForBrokerEndpoint(endpoint, timeoutMs = 2000) {
   while (Date.now() - start < timeoutMs) {
     const ready = await new Promise((resolve) => {
       const socket = connectToEndpoint(endpoint);
+      socket.setTimeout(timeoutMs, () => {
+        socket.destroy();
+        resolve(false);
+      });
       socket.on("connect", () => {
         socket.end();
         resolve(true);
@@ -80,7 +84,9 @@ export function loadBrokerSession(cwd) {
   }
 
   try {
-    return JSON.parse(fs.readFileSync(stateFile, "utf8"));
+    const session = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+    if (session.pidFile && !fs.existsSync(session.pidFile)) return null;
+    return session;
   } catch {
     return null;
   }
@@ -88,7 +94,7 @@ export function loadBrokerSession(cwd) {
 
 export function saveBrokerSession(cwd, session) {
   const stateDir = resolveStateDir(cwd);
-  fs.mkdirSync(stateDir, { recursive: true });
+  fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
   fs.writeFileSync(resolveBrokerStateFile(cwd), `${JSON.stringify(session, null, 2)}\n`, "utf8");
 }
 
@@ -148,6 +154,7 @@ export async function ensureBrokerSession(cwd, options = {}) {
 
   const ready = await waitForBrokerEndpoint(endpoint, options.timeoutMs ?? 2000);
   if (!ready) {
+    if (child.exitCode === null && !options.killProcess) child.kill();
     teardownBrokerSession({
       endpoint,
       pidFile,

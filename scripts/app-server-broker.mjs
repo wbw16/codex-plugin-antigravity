@@ -70,6 +70,14 @@ async function main() {
   let activeStreamSocket = null;
   let activeStreamThreadIds = null;
   const sockets = new Set();
+  let closing = false;
+  let idleTimer;
+  function scheduleIdleShutdown() {
+    clearTimeout(idleTimer);
+    if (!closing && sockets.size === 0) {
+      idleTimer = setTimeout(() => shutdown(server), 5 * 60_000);
+    }
+  }
 
   function clearSocketOwnership(socket) {
     if (activeRequestSocket === socket) {
@@ -100,11 +108,15 @@ async function main() {
   }
 
   async function shutdown(server) {
+    if (closing) return;
+    closing = true;
+    clearTimeout(idleTimer);
+    const stopped = new Promise((resolve) => server.close(resolve));
     for (const socket of sockets) {
       socket.end();
     }
     await appClient.close().catch(() => {});
-    await new Promise((resolve) => server.close(resolve));
+    await stopped;
     if (listenTarget.kind === "unix" && fs.existsSync(listenTarget.path)) {
       fs.unlinkSync(listenTarget.path);
     }
@@ -116,6 +128,7 @@ async function main() {
   appClient.setNotificationHandler(routeNotification);
 
   const server = net.createServer((socket) => {
+    clearTimeout(idleTimer);
     sockets.add(socket);
     socket.setEncoding("utf8");
     let buffer = "";
@@ -225,11 +238,13 @@ async function main() {
     socket.on("close", () => {
       sockets.delete(socket);
       clearSocketOwnership(socket);
+      scheduleIdleShutdown();
     });
 
     socket.on("error", () => {
       sockets.delete(socket);
       clearSocketOwnership(socket);
+      scheduleIdleShutdown();
     });
   });
 
@@ -243,7 +258,9 @@ async function main() {
     process.exit(0);
   });
 
-  server.listen(listenTarget.path);
+  server.listen(listenTarget.path, scheduleIdleShutdown);
+  // Never keep downstream turns waiting on a dead upstream connection.
+  appClient.exitPromise.then(() => shutdown(server));
 }
 
 main().catch((error) => {

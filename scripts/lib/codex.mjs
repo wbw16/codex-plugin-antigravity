@@ -39,12 +39,14 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+import { readModels, checkEffort } from "./models.mjs";
+import { IDLE_TIMEOUT_MS } from "./timeouts.mjs";
 import { readJsonFile } from "./fs.mjs";
 import { BROKER_BUSY_RPC_CODE, BROKER_ENDPOINT_ENV, CodexAppServerClient } from "./app-server.mjs";
 import { loadBrokerSession } from "./broker-lifecycle.mjs";
 import { binaryAvailable } from "./process.mjs";
 
-const SERVICE_NAME = "claude_code_codex_plugin";
+const SERVICE_NAME = "antigravity_codex_plugin";
 const TASK_THREAD_PREFIX = "Codex Companion Task";
 const DEFAULT_CONTINUE_PROMPT =
   "Continue from the current thread state. Pick the next highest-value step and follow through until the task is resolved.";
@@ -64,6 +66,7 @@ function buildThreadParams(cwd, options = {}) {
   return {
     cwd,
     model: options.model ?? null,
+    ...(options.serviceTier && { serviceTier: options.serviceTier }),
     approvalPolicy: options.approvalPolicy ?? "never",
     sandbox: options.sandbox ?? "read-only",
     serviceName: SERVICE_NAME,
@@ -77,6 +80,7 @@ function buildResumeParams(threadId, cwd, options = {}) {
     threadId,
     cwd,
     model: options.model ?? null,
+    ...(options.serviceTier && { serviceTier: options.serviceTier }),
     approvalPolicy: options.approvalPolicy ?? "never",
     sandbox: options.sandbox ?? "read-only"
   };
@@ -371,7 +375,7 @@ function completeTurn(state, turn = null, options = {}) {
 }
 
 function scheduleInferredCompletion(state) {
-  if (state.completed || state.finalTurn || !state.finalAnswerSeen) {
+  if (state.completed || state.finalTurn || state.error || !state.finalAnswerSeen) {
     return;
   }
 
@@ -382,14 +386,14 @@ function scheduleInferredCompletion(state) {
   clearCompletionTimer(state);
   state.completionTimer = setTimeout(() => {
     state.completionTimer = null;
-    if (state.completed || state.finalTurn || !state.finalAnswerSeen) {
+    if (state.completed || state.finalTurn || state.error || !state.finalAnswerSeen) {
       return;
     }
     if (state.pendingCollaborations.size > 0 || state.activeSubagentTurns.size > 0) {
       return;
     }
     completeTurn(state, null, { inferred: true });
-  }, 250);
+  }, 2000);
   state.completionTimer.unref?.();
 }
 
@@ -447,8 +451,11 @@ function recordItem(state, item, lifecycle, threadId = null) {
   }
 
   if (item.type === "exitedReviewMode") {
+    if (threadId !== state.threadId) return;
     state.reviewText = item.review ?? "";
     if (lifecycle === "completed" && item.review) {
+      state.finalAnswerSeen = true;
+      scheduleInferredCompletion(state);
       emitLogEvent(state.onProgress, {
         message: "Review output captured.",
         stderrMessage: null,
@@ -535,8 +542,13 @@ function applyTurnNotification(state, message) {
       }
       break;
     case "error":
+      if (message.params.willRetry || message.params.threadId !== state.threadId) {
+        emitProgress(state.onProgress, `Codex update: ${message.params.error.message}`);
+        break;
+      }
       state.error = message.params.error;
-      emitProgress(state.onProgress, `Codex error: ${message.params.error.message}`, "failed");
+      clearCompletionTimer(state);
+      state.rejectCompletion(new Error(`Codex error: ${message.params.error.message}`));
       break;
     case "turn/completed":
       if ((message.params.threadId ?? null) !== state.threadId) {
@@ -560,51 +572,59 @@ async function captureTurn(client, threadId, startRequest, options = {}) {
   const state = createTurnCaptureState(threadId, options);
   const previousHandler = client.notificationHandler;
 
-  client.setNotificationHandler((message) => {
-    if (!state.turnId) {
-      state.bufferedNotifications.push(message);
-      return;
-    }
-
+  let idleTimer;
+  const resetIdle = () => {
+    clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => {
+      // Best effort only. A missing response must not block reporting the timeout.
+      void client.request("turn/interrupt", { threadId: state.threadId, turnId: state.turnId }).catch(() => {});
+      state.rejectCompletion(new Error(
+        `No Codex activity for ${IDLE_TIMEOUT_MS} ms on turn ${state.turnId}. Interrupt requested. Check the workspace before retrying.`
+      ));
+    }, IDLE_TIMEOUT_MS);
+  };
+  const handle = (message) => {
+    if (state.completed) return;
     if (message.method === "thread/started" || message.method === "thread/name/updated") {
       applyTurnNotification(state, message);
-      return;
+    } else if (belongsToTurn(state, message)) {
+      resetIdle();
+      applyTurnNotification(state, message);
+    } else {
+      previousHandler?.(message);
     }
-
-    if (!belongsToTurn(state, message)) {
-        if (previousHandler) {
-          previousHandler(message);
-        }
-        return;
-    }
-
-    applyTurnNotification(state, message);
+  };
+  client.setNotificationHandler((message) => {
+    if (state.turnId) handle(message);
+    else state.bufferedNotifications.push(message);
   });
 
   try {
     const response = await startRequest();
-    options.onResponse?.(response, state);
-    state.turnId = response.turn?.id ?? null;
-    if (state.turnId) {
-      state.threadTurnIds.set(state.threadId, state.turnId);
-    }
-    for (const message of state.bufferedNotifications) {
-      if (belongsToTurn(state, message)) {
-        applyTurnNotification(state, message);
-      } else {
-        if (previousHandler) {
-          previousHandler(message);
-        }
-      }
-    }
+    if (!response.turn?.id) throw new Error("Codex did not return a turn ID.");
+    state.turnId = response.turn.id;
+    emitProgress(state.onProgress, `Turn accepted (${state.turnId}).`, "starting", { threadId, turnId: state.turnId });
+    state.threadTurnIds.set(state.threadId, state.turnId);
+    resetIdle();
+    for (const message of state.bufferedNotifications) handle(message);
     state.bufferedNotifications.length = 0;
 
     if (response.turn?.status && response.turn.status !== "inProgress") {
       completeTurn(state, response.turn);
     }
 
-    return await state.completion;
+    const outcome = await Promise.race([
+      state.completion,
+      client.exitPromise.then(() => {
+        throw client.exitError ?? new Error(`Codex connection closed before turn ${state.turnId} completed. Check the workspace before retrying.`);
+      })
+    ]);
+    if (outcome.finalTurn?.status !== "completed") {
+      throw new Error(outcome.finalTurn?.error?.message || `Codex turn ${state.turnId} ${outcome.finalTurn?.status ?? "ended unexpectedly"}.`);
+    }
+    return outcome;
   } finally {
+    clearTimeout(idleTimer);
     clearCompletionTimer(state);
     client.setNotificationHandler(previousHandler ?? null);
   }
@@ -722,7 +742,9 @@ async function requestExternalAgentSessionImport(client, params) {
 
   try {
     await client.request("externalAgentConfig/import", params);
-    await completed;
+    await Promise.race([completed, client.exitPromise.then(() => {
+      throw client.exitError ?? new Error("Codex connection closed during import.");
+    })]);
   } finally {
     clearTimeout(timeout);
     client.setNotificationHandler(previousHandler ?? null);
@@ -909,7 +931,7 @@ export function getSessionRuntimeStatus(env = process.env, cwd = process.cwd()) 
     return {
       mode: "shared",
       label: "shared session",
-      detail: "This Claude session is configured to reuse one shared Codex runtime.",
+      detail: "This workspace is configured to reuse one shared Codex runtime.",
       endpoint
     };
   }
@@ -941,7 +963,7 @@ export async function getCodexAuthStatus(cwd, options = {}) {
   try {
     client = await CodexAppServerClient.connect(cwd, {
       env: options.env,
-      reuseExistingBroker: true
+      disableBroker: true
     });
     return await getCodexAuthStatusFromClient(client, cwd);
   } catch (error) {
@@ -999,16 +1021,21 @@ export async function interruptAppServerTurn(cwd, { threadId, turnId }) {
   }
 }
 
+export async function listModels(cwd) {
+  return withDirectAppServer(cwd, readModels);
+}
+
 export async function runAppServerReview(cwd, options = {}) {
   const availability = getCodexAvailability(cwd);
   if (!availability.available) {
-    throw new Error("Codex CLI is not installed or is missing required runtime support. Install it with `npm install -g @openai/codex`, then rerun `/codex:setup`.");
+    throw new Error("Codex CLI is not installed or is missing required runtime support. Install it with `npm install -g @openai/codex`, then rerun `node scripts/codex-companion.mjs setup`.");
   }
 
   return withAppServer(cwd, async (client) => {
     emitProgress(options.onProgress, "Starting Codex review thread.", "starting");
     const thread = await startThread(client, cwd, {
       model: options.model,
+      serviceTier: options.serviceTier,
       sandbox: "read-only",
       ephemeral: true,
       threadName: options.threadName
@@ -1017,7 +1044,6 @@ export async function runAppServerReview(cwd, options = {}) {
     emitProgress(options.onProgress, `Thread ready (${sourceThreadId}).`, "starting", {
       threadId: sourceThreadId
     });
-    const delivery = options.delivery ?? "inline";
 
     const turnState = await captureTurn(
       client,
@@ -1025,20 +1051,10 @@ export async function runAppServerReview(cwd, options = {}) {
       () =>
         client.request("review/start", {
           threadId: sourceThreadId,
-          delivery,
+          delivery: "inline",
           target: options.target
         }),
-      {
-        onProgress: options.onProgress,
-        onResponse(response, state) {
-          if (response.reviewThreadId) {
-            state.threadIds.add(response.reviewThreadId);
-            if (delivery === "detached") {
-              state.threadId = response.reviewThreadId;
-            }
-          }
-        }
-      }
+      { onProgress: options.onProgress }
     );
 
     return {
@@ -1049,7 +1065,7 @@ export async function runAppServerReview(cwd, options = {}) {
       reviewText: turnState.reviewText,
       reasoningSummary: turnState.reasoningSummary,
       turn: turnState.finalTurn,
-      error: turnState.error,
+      error: turnState.finalTurn?.error ?? turnState.error,
       stderr: cleanCodexStderr(client.stderr)
     };
   });
@@ -1058,7 +1074,7 @@ export async function runAppServerReview(cwd, options = {}) {
 export async function importExternalAgentSession(cwd, options = {}) {
   const availability = getCodexAvailability(cwd);
   if (!availability.available) {
-    throw new Error("Codex CLI is not installed or is missing required runtime support. Install it with `npm install -g @openai/codex`, then rerun `/codex:setup`.");
+    throw new Error("Codex CLI is not installed or is missing required runtime support. Install it with `npm install -g @openai/codex`, then rerun `node scripts/codex-companion.mjs setup`.");
   }
   if (!options.sourcePath) {
     throw new Error("A Claude session source path is required.");
@@ -1095,30 +1111,25 @@ export async function importExternalAgentSession(cwd, options = {}) {
 export async function runAppServerTurn(cwd, options = {}) {
   const availability = getCodexAvailability(cwd);
   if (!availability.available) {
-    throw new Error("Codex CLI is not installed or is missing required runtime support. Install it with `npm install -g @openai/codex`, then rerun `/codex:setup`.");
+    throw new Error("Codex CLI is not installed or is missing required runtime support. Install it with `npm install -g @openai/codex`, then rerun `node scripts/codex-companion.mjs setup`.");
   }
 
   return withAppServer(cwd, async (client) => {
-    let threadId;
-
-    if (options.resumeThreadId) {
-      emitProgress(options.onProgress, `Resuming thread ${options.resumeThreadId}.`, "starting");
-      const response = await resumeThread(client, options.resumeThreadId, cwd, {
-        model: options.model,
-        sandbox: options.sandbox,
-        ephemeral: false
-      });
-      threadId = response.thread.id;
-    } else {
-      emitProgress(options.onProgress, "Starting Codex task thread.", "starting");
-      const response = await startThread(client, cwd, {
-        model: options.model,
-        sandbox: options.sandbox,
-        ephemeral: options.persistThread ? false : true,
-        threadName: options.persistThread ? options.threadName : options.threadName ?? null
-      });
-      threadId = response.thread.id;
-    }
+    const params = {
+      model: options.model,
+      serviceTier: options.serviceTier,
+      sandbox: options.sandbox,
+      ephemeral: !options.persistThread,
+      threadName: options.threadName
+    };
+    emitProgress(options.onProgress, options.resumeThreadId
+      ? `Resuming thread ${options.resumeThreadId}.`
+      : "Starting Codex task thread.", "starting");
+    const response = options.resumeThreadId
+      ? await resumeThread(client, options.resumeThreadId, cwd, params)
+      : await startThread(client, cwd, params);
+    const threadId = response.thread.id;
+    await checkEffort(client, response.model ?? options.model, options.effort);
 
     emitProgress(options.onProgress, `Thread ready (${threadId}).`, "starting", {
       threadId
@@ -1150,7 +1161,7 @@ export async function runAppServerTurn(cwd, options = {}) {
       finalMessage: turnState.lastAgentMessage,
       reasoningSummary: turnState.reasoningSummary,
       turn: turnState.finalTurn,
-      error: turnState.error,
+      error: turnState.finalTurn?.error ?? turnState.error,
       stderr: cleanCodexStderr(client.stderr),
       fileChanges: turnState.fileChanges,
       touchedFiles: collectTouchedFiles(turnState.fileChanges),
@@ -1162,7 +1173,7 @@ export async function runAppServerTurn(cwd, options = {}) {
 export async function findLatestTaskThread(cwd) {
   const availability = getCodexAvailability(cwd);
   if (!availability.available) {
-    throw new Error("Codex CLI is not installed or is missing required runtime support. Install it with `npm install -g @openai/codex`, then rerun `/codex:setup`.");
+    throw new Error("Codex CLI is not installed or is missing required runtime support. Install it with `npm install -g @openai/codex`, then rerun `node scripts/codex-companion.mjs setup`.");
   }
 
   return withAppServer(cwd, async (client) => {

@@ -5,26 +5,8 @@ import path from "node:path";
 
 import { resolveWorkspaceRoot } from "./workspace.mjs";
 
-const STATE_VERSION = 1;
-const PLUGIN_DATA_ENV = "CLAUDE_PLUGIN_DATA";
-const FALLBACK_STATE_ROOT_DIR = path.join(os.tmpdir(), "codex-companion");
-const STATE_FILE_NAME = "state.json";
 const JOBS_DIR_NAME = "jobs";
 const MAX_JOBS = 50;
-
-function nowIso() {
-  return new Date().toISOString();
-}
-
-function defaultState() {
-  return {
-    version: STATE_VERSION,
-    config: {
-      stopReviewGate: false
-    },
-    jobs: []
-  };
-}
 
 export function resolveStateDir(cwd) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
@@ -38,13 +20,8 @@ export function resolveStateDir(cwd) {
   const slugSource = path.basename(workspaceRoot) || "workspace";
   const slug = slugSource.replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "workspace";
   const hash = createHash("sha256").update(canonicalWorkspaceRoot).digest("hex").slice(0, 16);
-  const pluginDataDir = process.env[PLUGIN_DATA_ENV];
-  const stateRoot = pluginDataDir ? path.join(pluginDataDir, "state") : FALLBACK_STATE_ROOT_DIR;
-  return path.join(stateRoot, `${slug}-${hash}`);
-}
-
-export function resolveStateFile(cwd) {
-  return path.join(resolveStateDir(cwd), STATE_FILE_NAME);
+  const dataDir = process.env.CODEX_COMPANION_DATA || path.join(os.homedir(), ".gemini", "codex-companion");
+  return path.join(dataDir, "state", `${slug}-${hash}`);
 }
 
 export function resolveJobsDir(cwd) {
@@ -52,73 +29,55 @@ export function resolveJobsDir(cwd) {
 }
 
 export function ensureStateDir(cwd) {
-  fs.mkdirSync(resolveJobsDir(cwd), { recursive: true });
+  fs.mkdirSync(resolveJobsDir(cwd), { recursive: true, mode: 0o700 });
 }
 
-export function loadState(cwd) {
-  const stateFile = resolveStateFile(cwd);
-  if (!fs.existsSync(stateFile)) {
-    return defaultState();
-  }
-
-  try {
-    const parsed = JSON.parse(fs.readFileSync(stateFile, "utf8"));
-    return {
-      ...defaultState(),
-      ...parsed,
-      config: {
-        ...defaultState().config,
-        ...(parsed.config ?? {})
-      },
-      jobs: Array.isArray(parsed.jobs) ? parsed.jobs : []
-    };
-  } catch {
-    return defaultState();
-  }
+function active(job) {
+  return job.status === "queued" || job.status === "running";
 }
 
-function pruneJobs(jobs) {
-  return [...jobs]
-    .sort((left, right) => String(right.updatedAt ?? "").localeCompare(String(left.updatedAt ?? "")))
-    .slice(0, MAX_JOBS);
-}
-
-function removeFileIfExists(filePath) {
-  if (filePath && fs.existsSync(filePath)) {
-    fs.unlinkSync(filePath);
-  }
-}
-
-export function saveState(cwd, state) {
-  const previousJobs = loadState(cwd).jobs;
-  ensureStateDir(cwd);
-  const nextJobs = pruneJobs(state.jobs ?? []);
-  const nextState = {
-    version: STATE_VERSION,
-    config: {
-      ...defaultState().config,
-      ...(state.config ?? {})
-    },
-    jobs: nextJobs
-  };
-
-  const retainedIds = new Set(nextJobs.map((job) => job.id));
-  for (const job of previousJobs) {
-    if (retainedIds.has(job.id)) {
-      continue;
+// Per-job files are the source of truth. Concurrent workers never rewrite a shared index.
+export function listJobs(cwd) {
+  const dir = resolveJobsDir(cwd);
+  if (!fs.existsSync(dir)) return [];
+  const jobs = [];
+  for (const name of fs.readdirSync(dir)) {
+    if (!name.endsWith(".json")) continue;
+    let job;
+    try {
+      job = readJobFile(path.join(dir, name));
+    } catch (error) {
+      if (error.code === "ENOENT") continue; // Concurrent pruning.
+      throw error;
     }
-    removeJobFile(resolveJobFile(cwd, job.id));
-    removeFileIfExists(job.logFile);
+    if (active(job) && Number.isInteger(job.pid) && job.pid > 0) {
+      try {
+        process.kill(job.pid, 0);
+      } catch (error) {
+        if (error.code === "ESRCH") {
+          // Re-read after checking the process. It may have finished normally.
+          job = readJobFile(path.join(dir, name));
+          if (active(job)) {
+            job = { ...job, status: "failed", phase: "failed", pid: null,
+              completedAt: new Date().toISOString(), errorMessage: "Codex worker exited without recording a result." };
+            writeRecord(cwd, job.id, job);
+          }
+        }
+      }
+    }
+    const { request, rendered, result, ...summary } = job;
+    jobs.push(summary);
   }
-
-  fs.writeFileSync(resolveStateFile(cwd), `${JSON.stringify(nextState, null, 2)}\n`, "utf8");
-  return nextState;
+  return jobs;
 }
 
-export function updateState(cwd, mutate) {
-  const state = loadState(cwd);
-  mutate(state);
-  return saveState(cwd, state);
+function pruneFinishedJobs(cwd) {
+  const finished = listJobs(cwd).filter(job => !active(job))
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  for (const job of finished.slice(MAX_JOBS)) {
+    fs.rmSync(resolveJobFile(cwd, job.id), { force: true });
+    fs.rmSync(resolveJobLogFile(cwd, job.id), { force: true });
+  }
 }
 
 export function generateJobId(prefix = "job") {
@@ -126,58 +85,24 @@ export function generateJobId(prefix = "job") {
   return `${prefix}-${Date.now().toString(36)}-${random}`;
 }
 
-export function upsertJob(cwd, jobPatch) {
-  return updateState(cwd, (state) => {
-    const timestamp = nowIso();
-    const existingIndex = state.jobs.findIndex((job) => job.id === jobPatch.id);
-    if (existingIndex === -1) {
-      state.jobs.unshift({
-        createdAt: timestamp,
-        updatedAt: timestamp,
-        ...jobPatch
-      });
-      return;
-    }
-    state.jobs[existingIndex] = {
-      ...state.jobs[existingIndex],
-      ...jobPatch,
-      updatedAt: timestamp
-    };
-  });
-}
-
-export function listJobs(cwd) {
-  return loadState(cwd).jobs;
-}
-
-export function setConfig(cwd, key, value) {
-  return updateState(cwd, (state) => {
-    state.config = {
-      ...state.config,
-      [key]: value
-    };
-  });
-}
-
-export function getConfig(cwd) {
-  return loadState(cwd).config;
+function writeRecord(cwd, jobId, payload) {
+  ensureStateDir(cwd);
+  const jobFile = resolveJobFile(cwd, jobId);
+  const temp = `${jobFile}.${process.pid}.tmp`;
+  const record = { ...payload, updatedAt: new Date().toISOString() };
+  fs.writeFileSync(temp, JSON.stringify(record) + "\n", { mode: 0o600 });
+  fs.renameSync(temp, jobFile);
+  return jobFile;
 }
 
 export function writeJobFile(cwd, jobId, payload) {
-  ensureStateDir(cwd);
-  const jobFile = resolveJobFile(cwd, jobId);
-  fs.writeFileSync(jobFile, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
-  return jobFile;
+  const file = writeRecord(cwd, jobId, payload);
+  if (!active(payload)) pruneFinishedJobs(cwd);
+  return file;
 }
 
 export function readJobFile(jobFile) {
   return JSON.parse(fs.readFileSync(jobFile, "utf8"));
-}
-
-function removeJobFile(jobFile) {
-  if (fs.existsSync(jobFile)) {
-    fs.unlinkSync(jobFile);
-  }
 }
 
 export function resolveJobLogFile(cwd, jobId) {

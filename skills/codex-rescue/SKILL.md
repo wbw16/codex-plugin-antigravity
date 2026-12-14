@@ -5,8 +5,7 @@ description: >-
   tasks to OpenAI Codex, manage background Codex jobs (status, result, cancel),
   and verify local Codex CLI readiness (setup). Use when the user wants Antigravity
   to control or hand off tasks to Codex, resume a Codex session, check Codex job
-  progress/results, or mentions codex rescue, /codex:rescue, /codex:status,
-  /codex:result, /codex:cancel, /codex:setup, 让Codex修/写/查, or 委派给Codex.
+  progress/results, or mentions codex rescue, Codex models, Codex setup, 让Codex修/写/查, or 委派给Codex.
 ---
 
 # OpenAI Codex Delegation & Job Control (`codex-rescue`)
@@ -26,9 +25,11 @@ node "$HOME/.gemini/config/plugins/codex/scripts/codex-companion.mjs" setup --cw
 - If Codex CLI is missing and `npm` is available, use `ask_question` (`(Recommended) Install Codex`, `Skip for now`) before running `npm install -g @openai/codex`.
 - If Codex is installed but unauthenticated, instruct the user to run `codex login` in their terminal.
 
+To list models, efforts, and service tiers, run `node "$HOME/.gemini/config/plugins/codex/scripts/codex-companion.mjs" models --cwd "<repo-dir>" --json`. Inherit Codex defaults unless the user requests overrides.
+
 ## 2. Delegating Tasks to Codex (`rescue` / `task`)
 
-When delegating an investigation, diagnosis, or coding fix to Codex:
+Use `--write` only when the user asks for changes. Keep investigations and diagnosis read-only.
 
 1. **Check for a resumable Codex thread** (unless the user already specified `--resume` or `--fresh`):
    ```bash
@@ -41,13 +42,17 @@ When delegating an investigation, diagnosis, or coding fix to Codex:
    - Pass `--resume` or `--fresh` accordingly.
 
 2. **Delegate via the `codex-rescue` subagent** (preferred so prompt tightening and forwarding stay isolated):
-   - Call `invoke_subagent` with `TypeName: "codex-rescue"`, `Role: "Codex Task Forwarder"`, and pass the target `--cwd "<repo-dir>"`, routing flags (`--resume` / `--fresh`, `--background` / `--wait`, optional `--model <model|spark>`, optional `--effort <none|minimal|low|medium|high|xhigh>`), whether read-only was requested, and the user's task text.
+   - Call `invoke_subagent` with `TypeName: "codex-rescue"`, `Role: "Codex Task Forwarder"`, and pass the target `--cwd "<repo-dir>"`, routing flags (`--resume` / `--fresh`, `--background` / `--wait`, optional `--model <id>`, `--effort <level>`, `--service-tier <tier>`), whether read-only was requested, and the user's task text.
    - Wait for the subagent notification (do not poll) and present Codex's output verbatim to the user.
    - *(Direct CLI alternative)*: You may also invoke `codex-companion.mjs task` directly via `run_command`:
      ```bash
-     node "$HOME/.gemini/config/plugins/codex/scripts/codex-companion.mjs" task --cwd "<repo-dir>" --write [--background] [--resume-last|--fresh] [--model <m>] [--effort <e>] "<prompt>"
+     node "$HOME/.gemini/config/plugins/codex/scripts/codex-companion.mjs" task --cwd "<repo-dir>" [--write] [--background] [--resume-last|--fresh] [--model <m>] [--effort <e>] [--service-tier <tier>] -- "<prompt>"
      ```
      Note: `task --background` detaches its own background worker process immediately and prints a job ID (`task-...`).
+
+If a foreground completion notification times out, recover by job ID using the same status and result commands as for background work. If no ID was captured, list jobs and match by workspace, task and start time. Avoid guessing when multiple jobs match.
+
+A detached launch returns a job ID. The subagent notification confirms submission only. Report the ID. If the user wants the result now, wait with `status "<job-id>" --cwd "<repo-dir>" --wait --timeout-ms 180000 --json` using the same helper, then fetch `result` once the job finishes. If `waitTimedOut` is true, report the current phase and ID. Continue waiting for explicit monitoring requests. Never automatically replay a write task after disconnection or timeout.
 
 ## 3. Managing Background Codex Jobs (`status`, `result`, `cancel`)
 

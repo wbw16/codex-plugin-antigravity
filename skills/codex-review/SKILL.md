@@ -5,7 +5,7 @@ description: >-
   (adversarial-review) against local Git state via the Codex companion runtime.
   Use when the user asks Codex to review changes, do a cross-model code review,
   challenge implementation/architecture tradeoffs, or mentions codex review,
-  adversarial review, /codex:review, /codex:adversarial-review, 用Codex审查代码,
+  adversarial review, 用Codex审查代码,
   Codex review, or 对抗式审查.
 ---
 
@@ -27,6 +27,8 @@ Run a read-only code review or adversarial design review through the local OpenA
 - **`adversarial-review`** (Challenge / architectural review):
   - Challenges the chosen approach, hidden assumptions, tradeoffs, and failure modes under real-world conditions.
   - Supports `--base <ref>`, `--scope <auto|working-tree|branch>`, **plus optional `[focus text]`** after flags.
+
+Both reviews accept `--model <id>` and `--service-tier <tier>`. Only adversarial review accepts `--effort <level>`. Leave these unset unless requested.
 
 Always pass `--cwd "<repo-dir>"` (or `cd "<repo-dir>" && ...`) so `codex-companion.mjs` inspects the target Git repository.
 
@@ -52,7 +54,7 @@ node "$HOME/.gemini/config/plugins/codex/scripts/codex-companion.mjs" review --c
 node "$HOME/.gemini/config/plugins/codex/scripts/codex-companion.mjs" adversarial-review --cwd "<repo-dir>" [flags] [focus text]
 ```
 
-If Antigravity backgrounds the command because Codex takes longer than 10 seconds, wait for the completion notification without polling in a loop, then return Codex's full output verbatim.
+If Antigravity backgrounds the foreground command after 10 seconds, save the job ID printed on stderr. Wait for the completion notification and return the full output. If no notification arrives within 180 seconds, use the status and result commands below. If the ID was unavailable, list jobs with `status --cwd "<repo-dir>" --json` and match the review by type and start time. Avoid guessing when multiple jobs match.
 
 ### Background flow
 Launch with `run_command` (`WaitMsBeforeAsync: 500`):
@@ -61,7 +63,15 @@ Launch with `run_command` (`WaitMsBeforeAsync: 500`):
 node "$HOME/.gemini/config/plugins/codex/scripts/codex-companion.mjs" review --cwd "<repo-dir>" --background [flags]
 ```
 
-Tell the user that the Codex review has started in the background (Antigravity will notify automatically on completion, or you can inspect progress anytime via `codex-companion.mjs status --cwd "<repo-dir>"`).
+Report the returned job ID. The launch command finishes before the review. Its completion notification only confirms submission.
+
+If the user wants the review result in this conversation, run the following bounded wait. Use the actual job ID and repository path. If Antigravity backgrounds the wait, use its completion notification.
+
+```bash
+node "$HOME/.gemini/config/plugins/codex/scripts/codex-companion.mjs" status "<job-id>" --cwd "<repo-dir>" --wait --timeout-ms 180000 --json
+```
+
+On a terminal status, run `result "<job-id>" --cwd "<repo-dir>"` with the same helper. If `waitTimedOut` is true, report the current phase and job ID. Continue waiting if the user requested monitoring. Never start a duplicate review to recover a missing notification.
 
 ## 4. Handling Review Output & Errors
 

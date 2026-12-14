@@ -1,12 +1,12 @@
 ---
-name: gpt-5-4-prompting
+name: codex-prompting
 description: >-
-  Compose compact, XML-structured operator prompts for OpenAI Codex and GPT-5.4
+  Compose compact, XML-structured operator prompts for OpenAI Codex
   coding, review, diagnosis, and research workflows. Use when drafting or tightening
   prompts to send to Codex via codex-rescue or codex exec.
 ---
 
-# GPT-5.4 & Codex Prompting Guide
+# Codex Prompting Guide
 
 Use this skill when shaping a task prompt for OpenAI Codex (`codex-rescue` / `codex-companion.mjs task` / `codex exec`).
 

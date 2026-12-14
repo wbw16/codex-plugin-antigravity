@@ -1,0 +1,22 @@
+name: Codex compatibility
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        codex: ["0.174.0", "0.177.4"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install --no-save --ignore-scripts @openai/codex@${{ matrix.codex }} typescript@6.0.2 @types/node@22
+      - run: echo "$PWD/node_modules/.bin" >> "$GITHUB_PATH"
+      - run: codex app-server generate-ts --out .generated/app-server-types
+      - run: tsc --noEmit --allowJs --checkJs --module esnext --moduleResolution bundler --types node --target ES2022 --skipLibCheck --strict false scripts/lib/app-server.mjs scripts/lib/codex.mjs
+      - run: node --test tests/*.test.mjs
+        env:
+          TEST_CODEX_CLI: "1"
